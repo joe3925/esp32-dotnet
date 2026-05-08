@@ -3,11 +3,22 @@ using System.Collections.Generic;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using System.Threading.Tasks;
 using Veldrid;
 using Veldrid.Sdl2;
 using Veldrid.StartupUtilities;
 using ImGuiNET;
+
+internal sealed record SignInPayload(string email, string password, bool returnSecureToken);
+internal sealed record CreatedPayload(string createdUtc);
+
+[JsonSerializable(typeof(SignInPayload))]
+[JsonSerializable(typeof(CreatedPayload))]
+internal partial class AppJsonContext : JsonSerializerContext
+{
+}
 
 class Program
 {
@@ -16,7 +27,6 @@ class Program
 
     private static readonly HttpClient _http = new HttpClient();
 
-    // UI state
     private static string _email = "";
     private static string _password = "";
     private static bool _showPassword = false;
@@ -24,13 +34,11 @@ class Program
     private static string _status = "Not signed in.";
     private static bool _isBusy = false;
 
-    // Auth state
     private static string? _idToken = null;
     private static string? _refreshToken = null;
     private static DateTimeOffset _tokenExpiryUtc = DateTimeOffset.MinValue;
-    private static string? _userKey = null; // localId namespace key
+    private static string? _userKey = null;
 
-    // Data state
     private static List<string> _uuids = new List<string>();
     private static string _newUuid = "";
     private static int _selectedIndex = -1;
@@ -49,7 +57,7 @@ class Program
             preferDepthRangeZeroToOne: true
         );
 
-        GraphicsDevice gd = VeldridStartup.CreateGraphicsDevice(window, options, GraphicsBackend.Direct3D11);
+        GraphicsDevice gd = VeldridStartup.CreateGraphicsDevice(window, options, GraphicsBackend.OpenGL);
         CommandList cl = gd.ResourceFactory.CreateCommandList();
         ImGuiRenderer imgui = new ImGuiRenderer(gd, gd.MainSwapchain.Framebuffer.OutputDescription, window.Width, window.Height);
 
@@ -94,7 +102,6 @@ class Program
 
     private static void DrawUi()
     {
-        // Fill the whole app window (works on older ImGui.NET)
         var io = ImGui.GetIO();
         var size = io.DisplaySize;
 
@@ -113,25 +120,21 @@ class Program
 
         ImGui.Begin("Firebase Realtime DB", flags);
 
-        // --- Auth section ---
         if (!IsSignedIn)
         {
             ImGui.Text("Auth");
             ImGui.InputText("Email", ref _email, 256);
 
-            ImGui.PushItemWidth(-80);
             ImGui.InputText(
                 "Password",
                 ref _password,
                 256,
                 _showPassword ? ImGuiInputTextFlags.None : ImGuiInputTextFlags.Password
             );
-            ImGui.PopItemWidth();
 
-            ImGui.SameLine();
-            ImGui.Checkbox("👁", ref _showPassword);
+            ImGui.Checkbox("Show password", ref _showPassword);
 
-            using (DisableIf(_isBusy))
+            using (DisableIf(_isBusy || string.IsNullOrWhiteSpace(_email) || string.IsNullOrWhiteSpace(_password)))
             {
                 if (ImGui.Button("Sign In"))
                 {
@@ -139,7 +142,7 @@ class Program
                     {
                         _status = "Signing in...";
 
-                        var auth = await FirebaseSignInAsync(_email, _password);
+                        var auth = await FirebaseSignInAsync(_email.Trim(), _password);
 
                         _idToken = auth.IdToken;
                         _refreshToken = auth.RefreshToken;
@@ -174,10 +177,18 @@ class Program
         }
 
         ImGui.Separator();
-        ImGui.TextWrapped(_status);
+        if (_status.Contains("failed", StringComparison.OrdinalIgnoreCase))
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, new System.Numerics.Vector4(1.0f, 0.35f, 0.35f, 1.0f));
+            ImGui.TextWrapped(_status);
+            ImGui.PopStyleColor();
+        }
+        else
+        {
+            ImGui.TextWrapped(_status);
+        }
         ImGui.Spacing();
 
-        // --- Layout: list takes space, controls at bottom ---
         float footerHeight = ImGui.GetFrameHeightWithSpacing() * 3.5f;
         var avail = ImGui.GetContentRegionAvail();
 
@@ -225,14 +236,18 @@ class Program
                 if (ImGui.Button("Add"))
                 {
                     string uuidToAdd = _newUuid.Trim();
-                    uuidToAdd  = uuidToAdd.Replace(" ", "");
+                    uuidToAdd = uuidToAdd.Replace(" ", "");
                     RunAsync(async () =>
                     {
                         await EnsureValidIdTokenAsync();
                         string basePath = UserAuthBasePath();
                         await EnsurePathExistsAsync(basePath);
 
-                        await DbPutAsync($"{basePath}/{uuidToAdd}", new { createdUtc = DateTimeOffset.UtcNow.ToString("o") });
+                        await DbPutAsync(
+                            $"{basePath}/{uuidToAdd}",
+                            new CreatedPayload(DateTimeOffset.UtcNow.ToString("o")),
+                            AppJsonContext.Default.CreatedPayload
+                        );
 
                         _status = $"Added {uuidToAdd}.";
                         _newUuid = "";
@@ -263,6 +278,7 @@ class Program
         ImGui.End();
         ImGui.PopStyleVar(3);
     }
+
     private static void SignOut()
     {
         _idToken = null;
@@ -279,8 +295,6 @@ class Program
 
         _status = "Signed out.";
     }
-
-    // ---------------- Firebase REST helpers ----------------
 
     private static async Task RefreshListAsync()
     {
@@ -318,15 +332,22 @@ class Program
     private static async Task<AuthResult> FirebaseSignInAsync(string email, string password)
     {
         if (string.IsNullOrWhiteSpace(FirebaseWebApiKey))
-            throw new InvalidOperationException("FirebaseWebApiKey is not set.");
+            throw new InvalidOperationException("Firebase API key is not set.");
+
+        if (string.IsNullOrWhiteSpace(email))
+            throw new InvalidOperationException("Enter your email.");
+
+        if (string.IsNullOrWhiteSpace(password))
+            throw new InvalidOperationException("Enter your password.");
 
         var url = $"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={FirebaseWebApiKey}";
-        var payload = new { email, password, returnSecureToken = true };
+        var payload = new SignInPayload(email, password, true);
 
-        using var resp = await _http.PostAsync(url, JsonContent(payload));
+        using var resp = await _http.PostAsync(url, JsonContent(payload, AppJsonContext.Default.SignInPayload));
         var body = await resp.Content.ReadAsStringAsync();
+
         if (!resp.IsSuccessStatusCode)
-            throw new Exception($"Sign-in failed: {body}");
+            throw new InvalidOperationException(GetFirebaseAuthErrorMessage(body, "Sign-in failed."));
 
         using var doc = JsonDocument.Parse(body);
         string idToken = doc.RootElement.GetProperty("idToken").GetString()!;
@@ -336,7 +357,32 @@ class Program
 
         return new AuthResult(idToken, refreshToken, expiresIn, localId);
     }
+    private static string GetFirebaseAuthErrorMessage(string body, string fallback)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
 
+            if (!doc.RootElement.TryGetProperty("error", out var error))
+                return fallback;
+
+            if (!error.TryGetProperty("message", out var messageElement))
+                return fallback;
+
+            string? code = messageElement.GetString();
+
+            return code switch
+            {
+                "INVALID_LOGIN_CREDENTIALS" => "Sign-in failed: invalid email or password.",
+                "EMAIL_NOT_FOUND" => "Sign-in failed: no account exists for that email.",
+                _ => $"{fallback} Firebase error: {code ?? "unknown"}."
+            };
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
     private static async Task<RefreshResult> FirebaseRefreshTokenAsync(string refreshToken)
     {
         var url = $"https://securetoken.googleapis.com/v1/token?key={FirebaseWebApiKey}";
@@ -383,10 +429,20 @@ class Program
         return keys;
     }
 
-    private static async Task DbPutAsync(string path, object value)
+    private static async Task DbPutAsync<T>(string path, T value, JsonTypeInfo<T> jsonTypeInfo)
     {
         string url = $"{FirebaseDbBaseUrl.TrimEnd('/')}{NormalizePath(path)}.json?auth={Uri.EscapeDataString(_idToken!)}";
-        using var resp = await _http.PutAsync(url, JsonContent(value));
+        using var resp = await _http.PutAsync(url, JsonContent(value, jsonTypeInfo));
+        var body = await resp.Content.ReadAsStringAsync();
+        if (!resp.IsSuccessStatusCode)
+            throw new Exception($"DB write failed: {body}");
+    }
+
+    private static async Task DbPutEmptyObjectAsync(string path)
+    {
+        string url = $"{FirebaseDbBaseUrl.TrimEnd('/')}{NormalizePath(path)}.json?auth={Uri.EscapeDataString(_idToken!)}";
+        using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+        using var resp = await _http.PutAsync(url, content);
         var body = await resp.Content.ReadAsStringAsync();
         if (!resp.IsSuccessStatusCode)
             throw new Exception($"DB write failed: {body}");
@@ -407,9 +463,9 @@ class Program
         return path;
     }
 
-    private static StringContent JsonContent(object o)
+    private static StringContent JsonContent<T>(T value, JsonTypeInfo<T> jsonTypeInfo)
     {
-        var json = JsonSerializer.Serialize(o);
+        var json = JsonSerializer.Serialize(value, jsonTypeInfo);
         return new StringContent(json, Encoding.UTF8, "application/json");
     }
 
@@ -425,7 +481,7 @@ class Program
     {
         var existing = await DbGetRawAsync(path);
         if (existing == "null")
-            await DbPutAsync(path, new { });
+            await DbPutEmptyObjectAsync(path);
     }
 
     private static async Task<string> DbGetRawAsync(string path)
@@ -439,8 +495,6 @@ class Program
 
         return string.IsNullOrWhiteSpace(body) ? "null" : body;
     }
-
-    // ---------------- async runner + UI helpers ----------------
 
     private static void RunAsync(Func<Task> work)
     {
@@ -483,7 +537,6 @@ class Program
         public void Dispose() { }
     }
 
-    // DTOs
     private readonly record struct AuthResult(string IdToken, string RefreshToken, int ExpiresInSeconds, string LocalId);
     private readonly record struct RefreshResult(string IdToken, string? RefreshToken, int ExpiresInSeconds);
 }
